@@ -1,0 +1,210 @@
+name: Wake Up Supabase
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: 'Fail workflow if any project fails'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wake-supabase
+  cancel-in-progress: false
+
+jobs:
+  wake-supabase:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate SUPABASE_PROJECTS_JSON secret
+        env:
+          SUPABASE_PROJECTS_JSON: ${{ secrets.SUPABASE_PROJECTS_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_PROJECTS_JSON:-}" ]; then
+            echo "::error::Secret SUPABASE_PROJECTS_JSON is empty or not set."
+            exit 1
+          fi
+          if ! echo "$SUPABASE_PROJECTS_JSON" | jq -e 'type == "array" and length > 0' >/dev/null 2>&1; then
+            echo "::error::Secret SUPABASE_PROJECTS_JSON must be a non-empty JSON array."
+            exit 1
+          fi
+          count=$(echo "$SUPABASE_PROJECTS_JSON" | jq 'length')
+          echo "Validated SUPABASE_PROJECTS_JSON ($count project(s))."
+
+      - name: Wake up Supabase projects
+        id: wakeup
+        env:
+          SUPABASE_PROJECTS_JSON: ${{ secrets.SUPABASE_PROJECTS_JSON }}
+        run: |
+          set -uo pipefail
+
+          total=0
+          success_count=0
+          warning_count=0
+          failure_count=0
+          summary_rows=""
+
+          count=$(echo "$SUPABASE_PROJECTS_JSON" | jq 'length')
+
+          for i in $(seq 0 $((count - 1))); do
+            total=$((total + 1))
+            project=$(echo "$SUPABASE_PROJECTS_JSON" | jq -c ".[$i]")
+
+            raw_url=$(echo "$project" | jq -r '.url // empty')
+            url="${raw_url%/}"
+            name=$(echo "$project" | jq -r '.name // empty')
+            if [ -z "$name" ] && [ -n "$url" ]; then
+              name=$(echo "$url" | sed -E 's|^https?://([^/]+).*|\1|')
+            fi
+            if [ -z "$name" ]; then
+              name="project-$((i + 1))"
+            fi
+
+            api_key=$(echo "$project" | jq -r '.api_key // .anon_key // empty')
+            table=$(echo "$project" | jq -r '.table // "wakeup_sb"')
+            retention_days=$(echo "$project" | jq -r '.retention_days // 7')
+
+            if [ -n "$api_key" ]; then
+              echo "::add-mask::$api_key"
+            fi
+
+            echo "=== Processing: $name ==="
+
+            if [ -z "$url" ] || [ -z "$api_key" ]; then
+              echo "❌ [$name] Missing url or api_key"
+              failure_count=$((failure_count + 1))
+              summary_rows="${summary_rows}| ${name} | ❌ | ⏭️ | ⏭️ | Missing url or api_key |\n"
+              continue
+            fi
+
+            insert_status="❌"
+            delete_status="⏭️"
+            health_status="⏭️"
+            note_msg=""
+            project_failed=false
+            project_warned=false
+            insert_is_404=false
+
+            # 1. INSERT with retry (max 3 attempts on 429/5xx, backoff 5s, 15s)
+            http_code="000"
+            for attempt in 1 2 3; do
+              http_code=$(curl -sS --max-time 30 -o /tmp/body -w '%{http_code}' \
+                -X POST "${url}/rest/v1/${table}" \
+                -H "apikey: ${api_key}" \
+                -H "Authorization: Bearer ${api_key}" \
+                -H "Content-Type: application/json" \
+                -H "Prefer: return=minimal" \
+                -d '{"source":"github-actions","note":"SYSTEM_WAKEUP"}' || echo "000")
+
+              if [ "$http_code" = "429" ] || [ "${http_code#5}" != "$http_code" ]; then
+                if [ "$attempt" -eq 1 ]; then
+                  echo "⚠️ [$name] INSERT got HTTP $http_code, retrying in 5s..."
+                  sleep 5
+                elif [ "$attempt" -eq 2 ]; then
+                  echo "⚠️ [$name] INSERT got HTTP $http_code, retrying in 15s..."
+                  sleep 15
+                fi
+              else
+                break
+              fi
+            done
+
+            if [ "$http_code" = "200" ] || [ "$http_code" = "201" ] || [ "$http_code" = "204" ]; then
+              echo "✅ [$name] INSERT succeeded (HTTP $http_code)"
+              insert_status="✅ (${http_code})"
+            elif [ "$http_code" = "404" ]; then
+              echo "⚠️ [$name] INSERT returned HTTP 404: tabel belum dibuat (jalankan migrasi); DB sudah aktif"
+              insert_status="⚠️ (404)"
+              note_msg="Table ${table} not found; run migration"
+              project_warned=true
+              insert_is_404=true
+            elif [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
+              echo "❌ [$name] INSERT unauthorized (HTTP $http_code): check RLS, policy, or api_key"
+              insert_status="❌ (${http_code})"
+              note_msg="Unauthorized: check RLS/policy/key"
+              project_failed=true
+            else
+              echo "❌ [$name] INSERT failed (HTTP $http_code)"
+              insert_status="❌ (${http_code})"
+              note_msg="INSERT failed (HTTP ${http_code})"
+              project_failed=true
+            fi
+
+            # 2. DELETE retention (only if INSERT did not return 404)
+            if [ "$insert_is_404" = false ]; then
+              cutoff=$(date -u -d "-${retention_days} days" +%Y-%m-%dT%H:%M:%SZ)
+              encoded_cutoff=$(jq -rn --arg v "$cutoff" '$v|@uri')
+              del_code=$(curl -sS --max-time 30 -o /tmp/body -w '%{http_code}' \
+                -X DELETE "${url}/rest/v1/${table}?note=eq.SYSTEM_WAKEUP&created_at=lt.${encoded_cutoff}" \
+                -H "apikey: ${api_key}" \
+                -H "Authorization: Bearer ${api_key}" \
+                -H "Prefer: return=minimal" || echo "000")
+
+              if [ "$del_code" = "204" ] || [ "$del_code" = "200" ]; then
+                echo "✅ [$name] DELETE retention succeeded (HTTP $del_code)"
+                delete_status="✅ (${del_code})"
+              elif [ "$del_code" = "404" ]; then
+                echo "⚠️ [$name] DELETE returned HTTP 404"
+                delete_status="⚠️ (404)"
+                project_warned=true
+              else
+                echo "❌ [$name] DELETE failed (HTTP $del_code)"
+                delete_status="❌ (${del_code})"
+                project_failed=true
+                if [ -z "$note_msg" ]; then
+                  note_msg="DELETE failed (HTTP ${del_code})"
+                fi
+              fi
+            fi
+
+            # 3. Fallback health ping
+            health_code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+              -X GET "${url}/auth/v1/health" || echo "000")
+            if [ "$health_code" = "200" ]; then
+              echo "✅ [$name] Health ping OK (HTTP 200)"
+              health_status="✅ (200)"
+            else
+              echo "⚠️ [$name] Health ping returned HTTP $health_code"
+              health_status="⚠️ (${health_code})"
+            fi
+
+            if [ "$project_failed" = true ]; then
+              failure_count=$((failure_count + 1))
+            elif [ "$project_warned" = true ]; then
+              warning_count=$((warning_count + 1))
+            else
+              success_count=$((success_count + 1))
+              note_msg="OK"
+            fi
+
+            summary_rows="${summary_rows}| ${name} | ${insert_status} | ${delete_status} | ${health_status} | ${note_msg} |\n"
+          done
+
+          {
+            echo "## Wake Up Supabase Summary"
+            echo ""
+            echo "| Project | Insert | Delete | Health | Catatan |"
+            echo "| --- | --- | --- | --- | --- |"
+            printf "%b" "$summary_rows"
+            echo ""
+            echo "**Total:** ${total} | **Sukses:** ${success_count} | **Warning:** ${warning_count} | **Gagal:** ${failure_count}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Recap: total=$total, success=$success_count, warning=$warning_count, failed=$failure_count ==="
+          echo "failure_count=${failure_count}" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce strict mode if requested
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.strict == true && steps.wakeup.outputs.failure_count != '0' }}
+        run: |
+          echo "::error::Strict mode enabled and ${failure_count} project(s) failed."
+          exit 1
+        env:
+          failure_count: ${{ steps.wakeup.outputs.failure_count }}

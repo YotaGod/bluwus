@@ -1,0 +1,17 @@
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Caches & temporary files
+*.log
+*.tmp
+*.bak
+.cache/
+__pycache__/
+node_modules/
