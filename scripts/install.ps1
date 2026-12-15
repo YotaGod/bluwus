@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("project", "global")]
     [string]$Scope = "global",
@@ -85,6 +85,42 @@ foreach ($TargetDir in $Targets) {
 
         Write-Output "  [ok] $DestFile"
     }
+}
+
+function Add-BluwusInstructionBlock {
+    param([string]$FilePath)
+
+    $MarkerStart = "<!-- bluwus:start -->"
+    $Block = @"
+<!-- bluwus:start -->
+## bluwus — Wake Up Supabase Skill
+- Use the ``bluwus`` skill (``.codex/skills/bluwus/SKILL.md`` or ``.claude/skills/bluwus/SKILL.md`` or ``.agent/skills/bluwus/SKILL.md``) when setting up Supabase free-tier keep-alive automation.
+- Table name must be strictly ``wakeup_sb`` (lowercase).
+<!-- bluwus:end -->
+"@
+
+    if ((Test-Path $FilePath) -and ((Get-Content -Raw $FilePath) -match [regex]::Escape($MarkerStart))) {
+        Write-Output "  [skip] $FilePath already contains bluwus block"
+        return
+    }
+
+    if ($DryRun) {
+        Write-Output "  [dry-run] append bluwus block to $FilePath"
+        return
+    }
+
+    if (Test-Path $FilePath) {
+        Add-Content -Path $FilePath -Value "`n$Block" -Encoding UTF8
+    } else {
+        Set-Content -Path $FilePath -Value $Block -Encoding UTF8
+    }
+    Write-Output "  [ok] updated $FilePath"
+}
+
+if ($Scope -eq "project") {
+    Write-Output "Updating project agent instruction files..."
+    Add-BluwusInstructionBlock -FilePath "AGENTS.md"
+    Add-BluwusInstructionBlock -FilePath "CLAUDE.md"
 }
 
 Write-Output "Done."

@@ -131,4 +131,42 @@ while IFS= read -r target; do
   [[ -n "$target" ]] && install_to_target "$target"
 done < <(get_targets)
 
+append_agent_instructions() {
+  local file="$1"
+  local marker_start="<!-- bluwus:start -->"
+  local marker_end="<!-- bluwus:end -->"
+  local block
+  block=$(cat <<'EOF'
+<!-- bluwus:start -->
+## bluwus — Wake Up Supabase Skill
+- Use the `bluwus` skill (`.codex/skills/bluwus/SKILL.md` or `.claude/skills/bluwus/SKILL.md` or `.agent/skills/bluwus/SKILL.md`) when setting up Supabase free-tier keep-alive automation.
+- Table name must be strictly `wakeup_sb` (lowercase).
+<!-- bluwus:end -->
+EOF
+)
+
+  if [[ -f "$file" ]] && grep -qF "$marker_start" "$file"; then
+    echo "  [skip] $file already contains bluwus block"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "  [dry-run] append bluwus block to $file"
+    return 0
+  fi
+
+  if [[ -f "$file" ]]; then
+    printf '\n%s\n' "$block" >> "$file"
+  else
+    printf '%s\n' "$block" > "$file"
+  fi
+  echo "  [ok] updated $file"
+}
+
+if [[ "$SCOPE" == "project" ]]; then
+  echo "Updating project agent instruction files..."
+  append_agent_instructions "AGENTS.md"
+  append_agent_instructions "CLAUDE.md"
+fi
+
 echo "Done."
